@@ -3479,4 +3479,51 @@ ZTEST(lib_json_test, test_json_obj_walk_interleaved_mismatch)
 	zassert_true(json_obj_next_key_value(&obj, &kv) < 0, "'[{]}' must fail");
 }
 
+
+struct canary_string_buf {
+	uint32_t canary_before;
+	char s[8];
+	uint32_t canary_after;
+};
+
+static const struct json_obj_descr canary_string_buf_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct canary_string_buf, s, JSON_TOK_STRING_BUF),
+};
+
+ZTEST(lib_json_test, test_json_string_buf_canary_bounds)
+{
+	/* Exact fit: "a\u1234" is 7 bytes + NUL = 8 bytes */
+	char fit_json[] = "{\"s\":\"a\\u1234\"}";
+	struct canary_string_buf out = {
+		.canary_before = 0xDEADBEEFU,
+		.canary_after = 0xCAFEBABEU,
+	};
+	int ret;
+
+	ret = json_obj_parse(fit_json, strlen(fit_json), canary_string_buf_descr,
+			     ARRAY_SIZE(canary_string_buf_descr), &out);
+	zassert_equal(ret, 1, "Exact-fit STRING_BUF with \\u1234 should succeed");
+	zassert_str_equal(out.s, "a\\u1234", "Exact-fit STRING_BUF content mismatch");
+	zassert_equal(out.canary_before, 0xDEADBEEFU, "Canary before corrupted");
+	zassert_equal(out.canary_after, 0xCAFEBABEU, "Canary after corrupted");
+
+	/* 1 byte too long: "ab\u1234" is 8 bytes >= sizeof(out.s) */
+	char over_json[] = "{\"s\":\"ab\\u1234\"}";
+	static const char sentinel[8] = {'X', 'X', 'X', 'X', 'X', 'X', 'X', 'X'};
+	struct canary_string_buf over = {
+		.canary_before = 0xDEADBEEFU,
+		.canary_after = 0xCAFEBABEU,
+	};
+
+	memcpy(over.s, sentinel, sizeof(over.s));
+
+	ret = json_obj_parse(over_json, strlen(over_json), canary_string_buf_descr,
+			     ARRAY_SIZE(canary_string_buf_descr), &over);
+	zassert_equal(ret, -EINVAL, "Oversized STRING_BUF with \\u1234 must return -EINVAL");
+	zassert_mem_equal(over.s, sentinel, sizeof(over.s),
+			  "Oversized STRING_BUF rejection modified destination buffer");
+	zassert_equal(over.canary_before, 0xDEADBEEFU, "Canary before corrupted on overflow");
+	zassert_equal(over.canary_after, 0xCAFEBABEU, "Canary after corrupted on overflow");
+}
+
 ZTEST_SUITE(lib_json_test, NULL, NULL, NULL, NULL, NULL);

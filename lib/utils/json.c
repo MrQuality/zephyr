@@ -457,18 +457,29 @@ static int skip_field(struct json_obj *obj, struct json_obj_key_value *kv)
 }
 
 /**
- * @brief Unescape a JSON string, can work in-place if src == dst
+ * @brief Unescape a JSON string; supports in-place operation when src == dst.
+ *
+ * Source and destination buffers must either be identical (src == dst) or
+ * non-overlapping. On error, dst may be partially modified and is not
+ * guaranteed to be NUL-terminated.
+ *
  * @param src Source string with escape sequences
- * @param dst Destination buffer for unescaped string (can be same as src)
+ * @param dst Destination buffer for unescaped string (same as src or non-overlapping)
  * @param src_len Length of source string
- * @param dst_size Size of destination buffer
+ * @param dst_size Size of destination buffer (must be >= 1 for NUL terminator)
  * @return int Number of bytes written to destination, or -EINVAL on error
  */
 static int json_unescape_string(const char *src, char *dst, size_t src_len, size_t dst_size)
 {
 	const char *src_end = src + src_len;
 	char *dst_start = dst;
-	char *dst_end = dst_start + dst_size - 1; /* Point to last available byte (for null) */
+	char *dst_end;
+
+	if (dst_size == 0) {
+		return -EINVAL;
+	}
+
+	dst_end = dst_start + dst_size - 1; /* Point to last available byte (for null) */
 
 	while (src < src_end && dst < dst_end) {
 		if (*src == '\\') {
@@ -503,7 +514,10 @@ static int json_unescape_string(const char *src, char *dst, size_t src_len, size
 				*dst++ = '\t';
 				break;
 			default:
-				/* Unknown escape sequence, copy as-is */
+				/* Unknown escape sequence (e.g. \uXXXX), copy as-is */
+				if (dst_end - dst < 2) {
+					return -EINVAL;
+				}
 				*dst++ = '\\';
 				*dst++ = *src;
 				break;
@@ -512,6 +526,10 @@ static int json_unescape_string(const char *src, char *dst, size_t src_len, size
 		} else {
 			*dst++ = *src++;
 		}
+	}
+
+	if (src < src_end) {
+		return -EINVAL;
 	}
 
 	*dst = '\0';
@@ -523,16 +541,12 @@ static int decode_string_buf(const struct json_token *token, char *str, size_t s
 	size_t escaped_len = token->end - token->start;
 	int ret;
 
-	/* Safe approach: never copy more than (size - 1) bytes to leave room for null */
-	size_t safe_len = (escaped_len < size) ? escaped_len : (size - 1);
-
-	ret = json_unescape_string(token->start, str, safe_len, size);
-	if (ret < 0) {
+	if (size == 0 || escaped_len >= size) {
 		return -EINVAL;
 	}
 
-	/* Check if we had to truncate due to the original escaped string being too long */
-	if (escaped_len >= size) {
+	ret = json_unescape_string(token->start, str, escaped_len, size);
+	if (ret < 0) {
 		return -EINVAL;
 	}
 
