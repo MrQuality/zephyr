@@ -599,7 +599,7 @@ ZTEST(lib_json_test, test_json_decoding)
 	zassert_equal(ts.some_nested_struct.nested_bool, false,
 		      "Nested boolean value not decoded correctly");
 	zassert_str_equal(ts.some_nested_struct.nested_string,
-			  "this should be escaped: \\t",
+			  "this should be escaped: \t",
 			  "Nested string not decoded correctly");
 	zassert_str_equal(ts.some_nested_struct.nested_string_buf, "esc: \t",
 			  "Nested string-array not decoded correctly");
@@ -3524,6 +3524,314 @@ ZTEST(lib_json_test, test_json_string_buf_canary_bounds)
 			  "Oversized STRING_BUF rejection modified destination buffer");
 	zassert_equal(over.canary_before, 0xDEADBEEFU, "Canary before corrupted on overflow");
 	zassert_equal(over.canary_after, 0xCAFEBABEU, "Canary after corrupted on overflow");
+}
+
+
+struct tok_str_single {
+	const char *s;
+};
+
+static const struct json_obj_descr tok_str_single_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct tok_str_single, s, JSON_TOK_STRING),
+};
+
+struct tok_str_buf_single {
+	char s[16];
+};
+
+static const struct json_obj_descr tok_str_buf_single_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct tok_str_buf_single, s, JSON_TOK_STRING_BUF),
+};
+
+ZTEST(lib_json_test, test_json_tok_string_unescape_vectors)
+{
+	static const char exp_quote[] = {'a', '"', 'b', '\0'};
+	static const char exp_bs[] = {'a', '\\', 'b', '\0'};
+	static const char exp_lit_bs_n[] = {'\\', 'n', '\0'};
+	static const char exp_esc_only[] = {'"', '\\', '\n', '\t', '\0'};
+	static const char exp_two_bs[] = {'\\', '\\', '\0'};
+	static const char exp_unicode_mix[] = {
+		'a', '\n', 'b', '\\', 'u', '1', '2', '3', '4', 'c', '\t', 'd', '\0'
+	};
+
+	static const struct {
+		const char *json_input;
+		const char *expected;
+		size_t expected_len;
+	} vectors[] = {
+		{"{\"s\":\"\"}", "", 0},
+		{"{\"s\":\"hello world\"}", "hello world", 11},
+		{"{\"s\":\"a\\\"b\"}", exp_quote, 3},
+		{"{\"s\":\"a\\\\b\"}", exp_bs, 3},
+		{"{\"s\":\"\\\\n\"}", exp_lit_bs_n, 2},
+		{"{\"s\":\"a\\/b\"}", "a/b", 3},
+		{"{\"s\":\"\\b\\f\\n\\r\\t\"}", "\b\f\n\r\t", 5},
+		{"{\"s\":\"\\\"start\\\\\"}", "\"start\\", 7},
+		{"{\"s\":\"\\\"\\\\\\n\\t\"}", exp_esc_only, 4},
+		{"{\"s\":\"\\\\\\\\\"}", exp_two_bs, 2},
+		{"{\"s\":\"a\\nb\\u1234c\\td\"}", exp_unicode_mix, 12},
+		{"{\"s\":\"caf\xc3\xa9\"}", "caf\xc3\xa9", 5},
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(vectors); i++) {
+		char parse_buf[128];
+		struct tok_str_single out = {0};
+		int ret;
+
+		strncpy(parse_buf, vectors[i].json_input, sizeof(parse_buf) - 1);
+		parse_buf[sizeof(parse_buf) - 1] = '\0';
+
+		ret = json_obj_parse(parse_buf, strlen(parse_buf), tok_str_single_descr,
+				     ARRAY_SIZE(tok_str_single_descr), &out);
+		zassert_equal(ret, 1, "Vector %zu decode failed (ret=%d)", i, ret);
+		zassert_equal(out.s, parse_buf + 6,
+			      "Vector %zu pointer did not stay at token start", i);
+		zassert_equal(strlen(out.s), vectors[i].expected_len,
+			      "Vector %zu length mismatch", i);
+		zassert_mem_equal(out.s, vectors[i].expected, vectors[i].expected_len + 1,
+				  "Vector %zu bytes mismatch", i);
+	}
+
+	/* Also verify escaped forward slash decoding for JSON_TOK_STRING_BUF */
+	char slash_buf[] = "{\"s\":\"a\\/b\"}";
+	struct tok_str_buf_single buf_out = {0};
+	int ret = json_obj_parse(slash_buf, strlen(slash_buf), tok_str_buf_single_descr,
+				 ARRAY_SIZE(tok_str_buf_single_descr), &buf_out);
+
+	zassert_equal(ret, 1, "STRING_BUF escaped slash decode failed");
+	zassert_str_equal(buf_out.s, "a/b", "STRING_BUF escaped slash mismatch");
+}
+
+ZTEST(lib_json_test, test_json_tok_string_round_trip_stability)
+{
+	const char *expected_val = "path\\to\\\"file\"\n\t\r\b\f";
+	const char *expected_json = "{\"s\":\"path\\\\to\\\\\\\"file\\\"\\n\\t\\r\\b\\f\"}";
+	char encode_buf[128];
+	char parse_buf[128];
+	struct tok_str_single current = {.s = expected_val};
+	int ret;
+
+	/* Property 1: encode(v) == expected_json */
+	ret = json_obj_encode_buf(tok_str_single_descr, ARRAY_SIZE(tok_str_single_descr),
+				  &current, encode_buf, sizeof(encode_buf));
+	zassert_equal(ret, 0, "Initial encode failed");
+	zassert_str_equal(encode_buf, expected_json, "Encoded JSON mismatch");
+
+	/* Properties 2 & 3: 5 encode -> copy -> decode cycles remain stable */
+	for (int cycle = 0; cycle < 5; cycle++) {
+		struct tok_str_single decoded = {0};
+
+		ret = json_obj_encode_buf(tok_str_single_descr, ARRAY_SIZE(tok_str_single_descr),
+					  &current, encode_buf, sizeof(encode_buf));
+		zassert_equal(ret, 0, "Encode failed on cycle %d", cycle);
+		zassert_str_equal(encode_buf, expected_json,
+				  "Encoded JSON drifted on cycle %d", cycle);
+
+		strcpy(parse_buf, encode_buf);
+		ret = json_obj_parse(parse_buf, strlen(parse_buf), tok_str_single_descr,
+				     ARRAY_SIZE(tok_str_single_descr), &decoded);
+		zassert_equal(ret, 1, "Decode failed on cycle %d", cycle);
+		zassert_equal(strlen(decoded.s), strlen(expected_val),
+			      "Length drifted on cycle %d", cycle);
+		zassert_mem_equal(decoded.s, expected_val, strlen(expected_val) + 1,
+				  "Value corrupted on cycle %d", cycle);
+
+		current.s = decoded.s;
+	}
+}
+
+struct tok_str_arr {
+	const char *items[3];
+	size_t count;
+};
+
+static const struct json_obj_descr tok_str_arr_descr[] = {
+	JSON_OBJ_DESCR_ARRAY(struct tok_str_arr, items, 3, count, JSON_TOK_STRING),
+};
+
+struct tok_str_mixed {
+	int32_t id;
+	const char *msg;
+	bool ok;
+	size_t count;
+};
+
+static const struct json_mixed_arr_descr tok_str_mixed_descr[] = {
+	JSON_MIXED_ARR_DESCR_PRIM(struct tok_str_mixed, id, JSON_TOK_NUMBER, count),
+	JSON_MIXED_ARR_DESCR_PRIM(struct tok_str_mixed, msg, JSON_TOK_STRING, count),
+	JSON_MIXED_ARR_DESCR_PRIM(struct tok_str_mixed, ok, JSON_TOK_TRUE, count),
+};
+
+struct tok_str_sep_item {
+	const char *name;
+	int32_t code;
+};
+
+static const struct json_obj_descr tok_str_sep_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sep_item, name, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sep_item, code, JSON_TOK_NUMBER),
+};
+
+ZTEST(lib_json_test, test_json_tok_string_all_apis)
+{
+	/* 1. json_arr_parse() */
+	char arr_json[] = "[\"a\\nb\",\"c\\\"d\",\"e\\\\f\"]";
+	struct tok_str_arr arr_out = {0};
+	int ret;
+
+	ret = json_arr_parse(arr_json, strlen(arr_json), tok_str_arr_descr, &arr_out);
+	zassert_equal(ret, 0, "json_arr_parse failed (ret=%d)", ret);
+	zassert_equal(arr_out.count, 3, "Array count mismatch");
+	zassert_str_equal(arr_out.items[0], "a\nb", "Array item 0 mismatch");
+	zassert_str_equal(arr_out.items[1], "c\"d", "Array item 1 mismatch");
+	zassert_str_equal(arr_out.items[2], "e\\f", "Array item 2 mismatch");
+
+	/* 2. json_mixed_arr_parse() */
+	char mixed_json[] = "[7,\"line1\\n\\\"q\\\"\\\\end\",true]";
+	struct tok_str_mixed mixed_out = {0};
+
+	ret = json_mixed_arr_parse(mixed_json, strlen(mixed_json), tok_str_mixed_descr,
+				   ARRAY_SIZE(tok_str_mixed_descr), &mixed_out);
+	zassert_equal(ret, 3, "json_mixed_arr_parse failed (ret=%d)", ret);
+	zassert_equal(mixed_out.id, 7, "Mixed array id mismatch");
+	zassert_str_equal(mixed_out.msg, "line1\n\"q\"\\end", "Mixed array string mismatch");
+	zassert_true(mixed_out.ok, "Mixed array bool mismatch");
+
+	/* 3. json_arr_separate_parse_object() */
+	char sep_json[] = "[{\"name\":\"one\\tone\",\"code\":1},"
+			  "{\"name\":\"two\\\"two\",\"code\":2}]";
+	struct json_obj arr_state;
+	struct tok_str_sep_item item = {0};
+
+	ret = json_arr_separate_object_parse_init(&arr_state, sep_json, strlen(sep_json));
+	zassert_equal(ret, 0, "Separate array parse init failed");
+
+	ret = json_arr_separate_parse_object(&arr_state, tok_str_sep_descr,
+					     ARRAY_SIZE(tok_str_sep_descr), &item);
+	zassert_equal(ret, 0x3, "Separate object 0 parse failed");
+	zassert_str_equal(item.name, "one\tone", "Separate object 0 string mismatch");
+	zassert_equal(item.code, 1, "Separate object 0 code mismatch");
+
+	memset(&item, 0, sizeof(item));
+	ret = json_arr_separate_parse_object(&arr_state, tok_str_sep_descr,
+					     ARRAY_SIZE(tok_str_sep_descr), &item);
+	zassert_equal(ret, 0x3, "Separate object 1 parse failed");
+	zassert_str_equal(item.name, "two\"two", "Separate object 1 string mismatch");
+	zassert_equal(item.code, 2, "Separate object 1 code mismatch");
+
+	ret = json_arr_separate_parse_object(&arr_state, tok_str_sep_descr,
+					     ARRAY_SIZE(tok_str_sep_descr), &item);
+	zassert_equal(ret, 0, "Separate array end not detected");
+}
+
+struct tok_str_sync_nested {
+	const char *inner;
+};
+
+static const struct json_obj_descr tok_str_sync_nested_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sync_nested, inner, JSON_TOK_STRING),
+};
+
+struct tok_str_sync {
+	const char *s1;
+	int32_t num;
+	const char *s2;
+	bool flag;
+	struct tok_str_sync_nested sub;
+};
+
+static const struct json_obj_descr tok_str_sync_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sync, s1, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sync, num, JSON_TOK_NUMBER),
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sync, s2, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct tok_str_sync, flag, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_OBJECT(struct tok_str_sync, sub, tok_str_sync_nested_descr),
+};
+
+ZTEST(lib_json_test, test_json_tok_string_parser_sync)
+{
+	char payload[] = "{\"s1\":\"a\\nb\\tc\",\"num\":42,\"unknown\":{\"k\":\"v\"},"
+			 "\"s2\":\"\\\\q\\\"\",\"flag\":true,\"sub\":{\"inner\":\"x\\ry\"}}";
+	struct tok_str_sync out = {0};
+	int ret;
+
+	ret = json_obj_parse(payload, strlen(payload), tok_str_sync_descr,
+			     ARRAY_SIZE(tok_str_sync_descr), &out);
+	zassert_equal(ret, (1 << ARRAY_SIZE(tok_str_sync_descr)) - 1,
+		      "Sync parse failed (ret=%d)", ret);
+	zassert_str_equal(out.s1, "a\nb\tc", "s1 mismatch");
+	zassert_equal(out.num, 42, "num mismatch after shrinking s1");
+	zassert_str_equal(out.s2, "\\q\"", "s2 mismatch");
+	zassert_true(out.flag, "flag mismatch");
+	zassert_str_equal(out.sub.inner, "x\ry", "nested inner string mismatch");
+
+	/* Shrinking escaped string followed by malformed field must still fail */
+	char bad_tail[] = "{\"s1\":\"a\\nb\",\"num\":bad}";
+
+	memset(&out, 0, sizeof(out));
+	ret = json_obj_parse(bad_tail, strlen(bad_tail), tok_str_sync_descr,
+			     ARRAY_SIZE(tok_str_sync_descr), &out);
+	zassert_true(ret < 0, "Malformed trailing field must return error");
+}
+
+struct tok_raw_opq {
+	struct json_obj_token opq;
+};
+
+static const struct json_obj_descr tok_raw_opq_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct tok_raw_opq, opq, JSON_TOK_OPAQUE),
+};
+
+struct tok_raw_mixed_enc {
+	const char *enc;
+	size_t count;
+};
+
+static const struct json_mixed_arr_descr tok_raw_mixed_enc_descr[] = {
+	JSON_MIXED_ARR_DESCR_PRIM(struct tok_raw_mixed_enc, enc, JSON_TOK_ENCODED_OBJ, count),
+};
+
+ZTEST(lib_json_test, test_json_tok_string_raw_and_negative)
+{
+	char raw_opq_json[] = "{\"opq\":\"a\\nb\"}";
+	struct tok_raw_opq opq_out = {0};
+	int ret;
+
+	ret = json_obj_parse(raw_opq_json, strlen(raw_opq_json), tok_raw_opq_descr,
+			     ARRAY_SIZE(tok_raw_opq_descr), &opq_out);
+	zassert_equal(ret, 1, "Opaque token parse failed");
+	zassert_equal(opq_out.opq.length, 4, "Opaque length should stay raw");
+	zassert_mem_equal(opq_out.opq.start, "a\\nb", 4, "Opaque span must not be unescaped");
+
+	char raw_enc_str_json[] = "[\"raw\\nstr\"]";
+	struct tok_raw_mixed_enc enc_str_out = {0};
+
+	ret = json_mixed_arr_parse(raw_enc_str_json, strlen(raw_enc_str_json),
+				   tok_raw_mixed_enc_descr,
+				   ARRAY_SIZE(tok_raw_mixed_enc_descr), &enc_str_out);
+	zassert_equal(ret, 1, "Encoded raw string mixed array parse failed (ret=%d)", ret);
+	zassert_str_equal(enc_str_out.enc, "raw\\nstr",
+			  "Encoded raw string must not be unescaped");
+
+	/* Invalid escapes and unterminated strings must fail in obj and arr parsers */
+	char bad_esc[] = "{\"s\":\"bad\\q\"}";
+	char bad_trail[] = "{\"s\":\"bad\\";
+	char bad_unterm[] = "{\"s\":\"unterminated}";
+	char bad_arr[] = "[\"ok\\n\",\"bad\\q\"]";
+	struct tok_str_single s_out = {0};
+	struct tok_str_arr a_out = {0};
+
+	zassert_true(json_obj_parse(bad_esc, strlen(bad_esc), tok_str_single_descr,
+				    ARRAY_SIZE(tok_str_single_descr), &s_out) < 0,
+		     "Invalid escape in obj must fail");
+	zassert_true(json_obj_parse(bad_trail, strlen(bad_trail), tok_str_single_descr,
+				    ARRAY_SIZE(tok_str_single_descr), &s_out) < 0,
+		     "Trailing backslash in obj must fail");
+	zassert_true(json_obj_parse(bad_unterm, strlen(bad_unterm), tok_str_single_descr,
+				    ARRAY_SIZE(tok_str_single_descr), &s_out) < 0,
+		     "Unterminated string in obj must fail");
+	zassert_true(json_arr_parse(bad_arr, strlen(bad_arr), tok_str_arr_descr, &a_out) < 0,
+		     "Invalid escape in arr must fail");
 }
 
 ZTEST_SUITE(lib_json_test, NULL, NULL, NULL, NULL, NULL);

@@ -628,8 +628,13 @@ typedef int (*json_append_bytes_t)(const char *bytes, size_t len,
  *
  * Since this parser is designed for machine-to-machine communications, some
  * liberties were taken to simplify the design:
- * (1) strings are not unescaped (but only valid escape sequences are
- * accepted);
+ * (1) standard single-character JSON escapes (\\", \\\\, \\/, \\b, \\f,
+ * \\n, \\r, \\t) are unescaped in place for @ref JSON_TOK_STRING (mutating
+ * the input buffer) and into the destination buffer for
+ * @ref JSON_TOK_STRING_BUF, while \\uXXXX Unicode escapes are validated by
+ * the lexer and preserved verbatim (use @ref JSON_TOK_OPAQUE, which fills a
+ * @ref json_obj_token span not guaranteed to be NUL-terminated, or
+ * @ref json_obj_next_key_value if raw spans are required);
  * (2) no UTF-8 validation is performed; and
  * (3) only integer numbers are supported (no strtod() in the minimal libc).
  *
@@ -690,8 +695,13 @@ int64_t json_obj_parse(char *json, size_t len,
  *
  * Since this parser is designed for machine-to-machine communications, some
  * liberties were taken to simplify the design:
- * (1) strings are not unescaped (but only valid escape sequences are
- * accepted);
+ * (1) standard single-character JSON escapes (\\", \\\\, \\/, \\b, \\f,
+ * \\n, \\r, \\t) are unescaped in place for @ref JSON_TOK_STRING (mutating
+ * the input buffer) and into the destination buffer for
+ * @ref JSON_TOK_STRING_BUF, while \\uXXXX Unicode escapes are validated by
+ * the lexer and preserved verbatim (use @ref JSON_TOK_OPAQUE, which fills a
+ * @ref json_obj_token span not guaranteed to be NUL-terminated, or
+ * @ref json_obj_next_key_value if raw spans are required);
  * (2) no UTF-8 validation is performed; and
  * (3) only integer numbers are supported (no strtod() in the minimal libc).
  *
@@ -729,6 +739,10 @@ int json_arr_separate_object_parse_init(struct json_obj *json, char *payload, si
  *
  * Parses the JSON-encoded object pointed to by @a json object array, with
  * size @a len, according to the descriptor pointed to by @a descr.
+ *
+ * @note Standard single-character JSON escapes are unescaped in place for
+ * @ref JSON_TOK_STRING fields (mutating the payload buffer), while \\uXXXX
+ * escapes are preserved verbatim.
  *
  * @param json Pointer to JSON-object message state
  * @param descr Pointer to the descriptor array
@@ -1060,7 +1074,11 @@ struct json_mixed_arr_descr {
  * according to the provided mixed array descriptor and stores the result in the
  * user-supplied structure.
  *
- * @param json		Pointer to the input JSON string.
+ * @note Standard single-character JSON escapes are unescaped in place for
+ * @ref JSON_TOK_STRING fields (mutating @a json), while \\uXXXX escapes are
+ * preserved verbatim. On parse failure, @a json may be partially modified.
+ *
+ * @param json		Pointer to the input JSON string (mutable; modified in place).
  * @param len		Length of the input JSON string.
  * @param descr		Descriptor array describing the structure of the mixed array.
  * @param descr_len	Number of elements in the descriptor array.

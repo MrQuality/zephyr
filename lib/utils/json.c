@@ -536,6 +536,21 @@ static int json_unescape_string(const char *src, char *dst, size_t src_len, size
 	return dst - dst_start;
 }
 
+static int decode_string(const struct json_token *token, char **str)
+{
+	size_t len = token->end - token->start;
+	int ret;
+
+	ret = json_unescape_string(token->start, token->start, len, len + 1);
+	if (ret < 0) {
+		return ret;
+	}
+
+	*str = token->start;
+
+	return 0;
+}
+
 static int decode_string_buf(const struct json_token *token, char *str, size_t size)
 {
 	size_t escaped_len = token->end - token->start;
@@ -998,10 +1013,7 @@ static int64_t decode_value(struct json_obj *obj,
 	case JSON_TOK_STRING: {
 		char **str = field;
 
-		*value->end = '\0';
-		*str = value->start;
-
-		return 0;
+		return decode_string(value, str);
 	}
 	case JSON_TOK_STRING_BUF: {
 		char *str = field;
@@ -2120,9 +2132,7 @@ static int64_t decode_mixed_value(struct json_obj *obj,
 	case JSON_TOK_STRING: {
 		char **str_ptr = field;
 
-		*value->end = '\0';
-		*str_ptr = value->start;
-		return 0;
+		return decode_string(value, str_ptr);
 	}
 	case JSON_TOK_STRING_BUF: {
 		char *str_buf = field;
