@@ -380,6 +380,9 @@ static struct net_pkt *reassemble_packet(struct net_ipv6_reassembly *reass)
 	}
 
 	len = net_pkt_get_len(pkt) - sizeof(struct net_ipv6_hdr);
+	if (len < 0 || len > UINT16_MAX) {
+		goto error;
+	}
 
 	ipv6.hdr->len = net_htons(len);
 
@@ -433,6 +436,7 @@ void net_ipv6_frag_foreach(net_ipv6_frag_cb_t cb, void *user_data)
 static int fragments_are_ready(struct net_ipv6_reassembly *reass)
 {
 	unsigned int expected_offset = 0;
+	size_t frag_start;
 	bool more = true;
 	int i;
 
@@ -480,6 +484,12 @@ static int fragments_are_ready(struct net_ipv6_reassembly *reass)
 		return 0;
 	}
 
+	frag_start = net_pkt_ipv6_fragment_start(reass->pkt[0]);
+	if (frag_start < sizeof(struct net_ipv6_hdr) ||
+	    (frag_start - sizeof(struct net_ipv6_hdr)) + expected_offset > UINT16_MAX) {
+		return -EBADMSG;
+	}
+
 	return 1;
 }
 
@@ -517,6 +527,10 @@ enum net_verdict net_ipv6_handle_fragment_hdr(struct net_pkt *pkt,
 {
 	struct net_ipv6_reassembly *reass = NULL;
 	struct net_pkt *reass_pkt = NULL;
+	size_t pkt_len;
+	size_t frag_start;
+	size_t unfrag_ext_len;
+	size_t payload_len;
 	uint16_t flag;
 	bool found;
 	uint8_t more;
@@ -545,6 +559,26 @@ enum net_verdict net_ipv6_handle_fragment_hdr(struct net_pkt *pkt,
 		 */
 		net_icmpv6_send_error(pkt, NET_ICMPV6_PARAM_PROBLEM,
 				      NET_ICMPV6_PARAM_PROB_HEADER, NET_IPV6H_LENGTH_OFFSET);
+		return NET_DROP;
+	}
+
+	pkt_len = net_pkt_get_len(pkt);
+	frag_start = net_pkt_ipv6_fragment_start(pkt);
+	if (frag_start < sizeof(struct net_ipv6_hdr) ||
+	    pkt_len < frag_start + sizeof(struct net_ipv6_frag_hdr)) {
+		return NET_DROP;
+	}
+
+	unfrag_ext_len = frag_start - sizeof(struct net_ipv6_hdr);
+	payload_len = pkt_len - frag_start - sizeof(struct net_ipv6_frag_hdr);
+
+	if (unfrag_ext_len + net_pkt_ipv6_fragment_offset(pkt) + payload_len > UINT16_MAX) {
+		/* RFC 8200 section 4.5: discard oversized fragment and send
+		 * Parameter Problem Code 0 pointing to the Fragment Offset field.
+		 */
+		net_icmpv6_send_error(pkt, NET_ICMPV6_PARAM_PROBLEM,
+				      NET_ICMPV6_PARAM_PROB_HEADER,
+				      frag_start + offsetof(struct net_ipv6_frag_hdr, offset));
 		return NET_DROP;
 	}
 
